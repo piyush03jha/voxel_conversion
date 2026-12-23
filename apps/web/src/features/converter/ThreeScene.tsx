@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Canvas } from '@react-three/fiber'
+import { useEffect, useState, useRef } from 'react'
+import { Canvas,useThree } from '@react-three/fiber'
 import { Edges, OrbitControls } from '@react-three/drei'
 import { Box3, Group, Mesh, MeshStandardMaterial, Vector3 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
@@ -16,7 +16,33 @@ function dispose(scene:Group){
     }
   })
 }
-export default function ThreeScene({ file }: { file: File | null }) {
+function LinkedControls({sync}:{sync?:EventTarget}){
+  const controls=useRef<React.ComponentRef<typeof OrbitControls>>(null)
+  const {camera,invalidate}=useThree()
+  useEffect(()=>{
+    const orbit=controls.current
+    if(!orbit||!sync)return
+    let applying=false
+    const send=()=>{
+      if(!applying)sync.dispatchEvent(new CustomEvent('move',{detail:{camera,target:orbit.target}}))
+    }
+    const receive=(event:Event)=>{
+      const detail=(event as CustomEvent).detail
+      if(detail.camera===camera)return
+      applying=true
+      camera.position.copy(detail.camera.position)
+      orbit.target.copy(detail.target)
+      orbit.update()
+      invalidate()
+      applying=false
+    }
+    sync.addEventListener('move',receive)
+    orbit.addEventListener('change',send)
+    return()=>{sync.removeEventListener('move',receive);orbit.removeEventListener('change',send)}
+  },[camera,invalidate,sync])
+  return <OrbitControls ref={controls} enableDamping={!sync} enablePan enableZoom minDistance={2.5} maxDistance={8}/>
+}
+export default function ThreeScene({ file,sync,wire }: { file: File | null;sync?:EventTarget;wire?:boolean }) {
   const [model,setModel]=useState<ModelState|null>(null)
   useEffect(()=>{
     if(!file)return
@@ -63,13 +89,26 @@ export default function ThreeScene({ file }: { file: File | null }) {
   const current=model?.file===file?model:null
   if(file&&!current)return <div className="scene-loading">Preparing geometry preview…</div>
   if(file&&current?.error)return <div className="scene-loading" role="status">{current.error}</div>
-  return <Canvas camera={{position:[3.7,2.4,4.4],fov:40}} dpr={[1,1.5]} frameloop="demand" fallback={<div className="scene-loading">WebGL is unavailable.</div>}>
+  return <Canvas camera={{position:[3.7,2.4,4.4],fov:40}} dpr={[1,sync||window.innerWidth<700?1:1.5]} frameloop="demand" fallback={<div className="scene-loading">WebGL is unavailable.</div>}>
     <color attach="background" args={['#101b1c']}/>
     <ambientLight intensity={1.7}/>
     <directionalLight position={[4,5,6]} intensity={3} color="#ddfff4"/>
     <directionalLight position={[-4,-2,-3]} intensity={2} color="#79a9ff"/>
-    {file&&current?.scene?<primitive object={current.scene} dispose={null}/>:<mesh><icosahedronGeometry args={[1.45,1]}/><meshStandardMaterial color="#8ce5c5" roughness={.28} metalness={.55} flatShading/><Edges color="#d5fff1" threshold={12}/></mesh>}
+    {file&&current?.scene?<Geometry scene={current.scene} wire={wire}/>:<mesh><icosahedronGeometry args={[1.45,1]}/><meshStandardMaterial color="#8ce5c5" roughness={.28} metalness={.55} flatShading/><Edges color="#d5fff1" threshold={12}/></mesh>}
     <gridHelper args={[9,18,'#2b4947','#1d3333']} position={[0,-1.7,0]}/>
-    <OrbitControls enablePan enableZoom minDistance={2.5} maxDistance={8}/>
+    <LinkedControls sync={sync}/>
   </Canvas>
+}
+function Geometry({scene,wire}:{scene:Group;wire?:boolean}){
+  const invalidate=useThree(state=>state.invalidate)
+  useEffect(()=>{
+    scene.traverse(obj=>{
+      if(obj instanceof Mesh && obj.material instanceof MeshStandardMaterial){
+        obj.material.wireframe=!!wire
+        obj.material.needsUpdate=true
+      }
+    })
+    invalidate()
+  },[wire,scene,invalidate])
+  return <primitive object={scene} dispose={null}/>
 }

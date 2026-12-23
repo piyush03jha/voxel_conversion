@@ -18,13 +18,18 @@ def need_mesh():
     if not mesh_objects():
         raise RuntimeError("No exportable mesh faces")
 
-def compress_scene(level):
+def compress_scene(level, target_bytes=None, baseline_bytes=None):
     # Static mesh outputs only. Do not decimate animated/skinned/morph scenes.
     if any(o.type == "ARMATURE" or o.animation_data or
            (o.type == "MESH" and (o.data.shape_keys or o.data.animation_data))
            for o in bpy.context.scene.objects):
         return False
     ratio = {"Low": 0.85, "Medium": 0.60, "High": 0.30}[level]
+    if target_bytes and baseline_bytes:
+        # Single bounded pass, retain at least 30% of faces even for tiny targets.
+        ratio = min(1.0, max(0.30, 0.98 * target_bytes / baseline_bytes))
+        if ratio == 1.0:
+            return False
     need_mesh()
     for obj in mesh_objects():
         if len(obj.data.polygons) < 20:
@@ -96,13 +101,17 @@ def export_3mf(path, level):
                 write(f'<item objectid="{oid}"/>')
             write('</build></model>')
 
-def export_scene(target, path, level):
+def export_scene(target, path, level, package_output=False):
     if target == "STL":
         need_mesh()
-        checked(bpy.ops.wm.stl_export, filepath=path, ascii_format=False, export_selected_objects=False, apply_modifiers=True)
+        meters_per_unit = bpy.context.scene.unit_settings.scale_length
+        if not math.isfinite(meters_per_unit) or meters_per_unit <= 0:
+            raise RuntimeError('Invalid scene unit scale')
+        # STL has no unit metadata. Emit millimetres for printing, not Blender metres.
+        checked(bpy.ops.wm.stl_export, filepath=path, ascii_format=False, export_selected_objects=False, apply_modifiers=True, global_scale=1000.0 * meters_per_unit, use_scene_unit=False)
     elif target == "OBJ":
         need_mesh()
-        checked(bpy.ops.wm.obj_export, filepath=path, export_materials=False, export_uv=True, export_normals=True, apply_modifiers=True, export_colors=True)
+        checked(bpy.ops.wm.obj_export, filepath=path, export_materials=package_output, path_mode='COPY' if package_output else 'AUTO', export_pbr_extensions=package_output, export_uv=True, export_normals=True, apply_modifiers=True, export_colors=True)
     elif target == "PLY":
         need_mesh()
         checked(bpy.ops.wm.ply_export, filepath=path, ascii_format=False, export_selected_objects=False, apply_modifiers=True)
@@ -110,7 +119,7 @@ def export_scene(target, path, level):
         checked(bpy.ops.export_scene.fbx, filepath=path, path_mode="COPY", embed_textures=True, bake_anim=True)
     elif target in ("USD", "USDA", "USDC", "USDZ"):
         # Single file: omit material graphs that would refer to external textures.
-        checked(bpy.ops.wm.usd_export, filepath=path, export_animation=True, export_materials=False, export_textures=False, export_custom_properties=False)
+        checked(bpy.ops.wm.usd_export, filepath=path, export_animation=True, export_materials=package_output or target=='USDZ', export_textures=package_output or target=='USDZ', export_textures_mode='NEW', relative_paths=True, export_custom_properties=False)
     elif target == "ABC":
         start, end = bpy.context.scene.frame_start, bpy.context.scene.frame_end
         if end - start > 1000:

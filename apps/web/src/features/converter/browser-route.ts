@@ -1,7 +1,9 @@
 import type { ModelFormat, CompressionLevel } from './compatibility'
 import { isConversionSupported } from './compatibility'
 
-export const LOCAL_MAX_BYTES = 10 * 1024 * 1024
+const ram = typeof navigator==='undefined'?undefined:(navigator as Navigator & {deviceMemory?:number}).deviceMemory
+// Conservative for unknown devices. The independent triangle and output limits still apply.
+export const LOCAL_MAX_BYTES = (ram && ram<=2 ? 5 : ram && ram>=8 ? 20 : 10) * 1024 * 1024
 export const LOCAL_MAX_TRIANGLES = 200000
 const mesh = ['STL', 'OBJ', 'PLY']
 const meshOutputs = [...mesh, 'GLB', 'GLTF']

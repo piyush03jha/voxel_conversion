@@ -7,6 +7,8 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const MAX_VERTICES = LOCAL_MAX_TRIANGLES * 3
 const MAX_OUTPUT = 50 * 1024 * 1024
+// STL convention: millimetres; canonical geometry and glTF use metres.
+const STL_TO_METRES = 0.001
 const fail = (): never => { throw new Error('This model needs the server converter (unsupported content or local complexity limit).') }
 const number = (v: string) => {
   if (!v || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v)) return fail()
@@ -129,7 +131,7 @@ function binaryStl(m:Mesh) {
   new Uint8Array(bytes).set(encoder.encode('Formshift binary STL'))
   d.setUint32(80,m.indices.length/3,true)
   for(let i=0;i<m.indices.length;i+=3){
-    const a=coords(m,m.indices[i],true),b=coords(m,m.indices[i+1],true),c=coords(m,m.indices[i+2],true)
+    const a=coords(m,m.indices[i],true).map(x=>x/STL_TO_METRES),b=coords(m,m.indices[i+1],true).map(x=>x/STL_TO_METRES),c=coords(m,m.indices[i+2],true).map(x=>x/STL_TO_METRES)
     const u=b.map((v,j)=>v-a[j]),v=c.map((n,j)=>n-a[j])
     const n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]]
     const length=Math.hypot(...n)
@@ -187,12 +189,16 @@ function makeGltf(doc:GltfDocument,bin:Uint8Array,target:'GLB'|'GLTF') {
   d.setUint32(20+jsonLength,binLength,true);u.set([66,73,78,0],24+jsonLength);u.set(bin,28+jsonLength)
   return new Blob([bytes],{type:'model/gltf-binary'})
 }
-function meshGltf(m:Mesh,target:'GLB'|'GLTF') {
+function meshGltf(m:Mesh,target:'GLB'|'GLTF',color?:string) {
+  const rgba=color?[1,3,5].map(i=>{
+    const c=parseInt(color.slice(i,i+2),16)/255
+    return c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4
+  }).concat(1):null
   const positions=m.positions,indices=m.indices,bin=new Uint8Array((positions.length+indices.length)*4),d=new DataView(bin.buffer)
   const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity]
   positions.forEach((v,i)=>{d.setFloat32(i*4,v,true);lo[i%3]=Math.min(lo[i%3],v);hi[i%3]=Math.max(hi[i%3],v)})
   indices.forEach((v,i)=>d.setUint32((positions.length+i)*4,v,true))
-  return makeGltf({asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],meshes:[{primitives:[{attributes:{POSITION:0},indices:1,mode:4}]}],buffers:[{byteLength:bin.length}],bufferViews:[{buffer:0,byteOffset:0,byteLength:positions.length*4,target:34962},{buffer:0,byteOffset:positions.length*4,byteLength:indices.length*4,target:34963}],accessors:[{bufferView:0,componentType:5126,count:positions.length/3,type:'VEC3',min:lo,max:hi},{bufferView:1,componentType:5125,count:indices.length,type:'SCALAR'}]},bin,target)
+  return makeGltf({asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],materials:rgba?[{pbrMetallicRoughness:{baseColorFactor:rgba,metallicFactor:0}}]:undefined,meshes:[{primitives:[{attributes:{POSITION:0},indices:1,mode:4,material:rgba?0:undefined}]}],buffers:[{byteLength:bin.length}],bufferViews:[{buffer:0,byteOffset:0,byteLength:positions.length*4,target:34962},{buffer:0,byteOffset:positions.length*4,byteLength:indices.length*4,target:34963}],accessors:[{bufferView:0,componentType:5126,count:positions.length/3,type:'VEC3',min:lo,max:hi},{bufferView:1,componentType:5125,count:indices.length,type:'SCALAR'}]},bin,target)
 }
 function repack(bytes:ArrayBuffer,input:'GLB'|'GLTF',target:'GLB'|'GLTF'){
   let doc:GltfDocument,bin:Uint8Array
@@ -224,7 +230,7 @@ export function convertBytes(bytes:ArrayBuffer,input:ModelFormat,output:ModelFor
   let result:Blob
   if((input==='GLB'||input==='GLTF')&&(output==='GLB'||output==='GLTF'))result=repack(bytes,input,output)
   else {
-    const m=input==='STL'?stl(bytes):input==='OBJ'?obj(bytes):input==='PLY'?ply(bytes):fail()
+    const m=readMesh(bytes,input)
     if(output==='STL')result=binaryStl(m)
     else if(output==='OBJ')result=asciiObj(m)
     else if(output==='PLY')result=binaryPly(m)
@@ -233,4 +239,22 @@ export function convertBytes(bytes:ArrayBuffer,input:ModelFormat,output:ModelFor
   }
   if(!result.size||result.size>MAX_OUTPUT)fail()
   return result
+}
+
+export function readMesh(bytes:ArrayBuffer,input:ModelFormat){
+    if(!bytes.byteLength||bytes.byteLength>LOCAL_MAX_BYTES)fail()
+    const m=input==='STL'?stl(bytes):input==='OBJ'?obj(bytes):input==='PLY'?ply(bytes):fail()
+    if(input==='STL')for(let i=0;i<m.positions.length;i++)m.positions[i]*=STL_TO_METRES
+    return m
+}
+
+export function resizedMesh(mesh:Mesh,scale:number[],color?:string){
+  if(scale.length!==3||scale.some(x=>!Number.isFinite(x)||x<0.0001||x>10000))fail()
+  if(color&&!/^#[a-f0-9]{6}$/i.test(color))fail()
+  // Internal Y-up coordinates correspond to physical X, Z and -Y.
+  const factors=[scale[0],scale[2],scale[1]]
+  const positions=mesh.positions.map((x,i)=>x*factors[i%3])
+  if(positions.some(x=>!Number.isFinite(x)||Math.abs(x)>1e12))fail()
+  const next={positions,indices:mesh.indices}
+  return color?meshGltf(next,'GLB',color):binaryStl(next)
 }

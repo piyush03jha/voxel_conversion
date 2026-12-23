@@ -27,10 +27,14 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             out = json.loads(dst.read_bytes())
             self.assertEqual(base64.b64decode(out["buffers"][0]["uri"].split(",")[1]),raw)
+            packed=pathlib.Path(tmp)/'repacked.glb'
+            self.assertEqual(run('repack-gltf.py',dst,packed).returncode,0)
+            data=packed.read_bytes()
+            self.assertEqual(data[28+struct.unpack_from('<I',data,12)[0]:],padded)
     def test_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp)/"output"
-            for ext, content in [("STL", b"\0"*80+struct.pack("<I",1)+b"\0"*50), ("OBJ", b"v 0 0 0\nf 1 2 3\n"), ("PLY",b"ply\n"), ("FBX",b"Kaydara FBX Binary"), ("USDA",b"#usda 1.0"), ("USDC",b"PXR-USDC"), ("ABC",b"Ogawa"), ("BVH",b"HIERARCHY"), ("SVG",b'<svg xmlns="http://www.w3.org/2000/svg"/>'), ("PDF",b"%PDF-1.7")]:
+            for ext, content in [("STL", b"\0"*80+struct.pack("<I",1)+b"\0"*50), ("OBJ", b"v 0 0 0\nf 1 2 3\n"), ("PLY",b"ply\nformat ascii 1.0\nelement vertex 3\nelement face 1\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"), ("FBX",b"Kaydara FBX Binary"), ("USDA",b"#usda 1.0"), ("USDC",b"PXR-USDC"), ("ABC",b"Ogawa"), ("BVH",b"HIERARCHY"), ("SVG",b'<svg xmlns="http://www.w3.org/2000/svg"/>'), ("PDF",b"%PDF-1.7")]:
                 with self.subTest(ext=ext):
                     path.write_bytes(content)
                     self.assertEqual(run("verify-output.py", path, ext).returncode,0)
