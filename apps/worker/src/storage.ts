@@ -50,7 +50,11 @@ export async function readGlbInfo(path: string, maxBytes: number) {
     const declared = doc.buffers[0].byteLength
     if (!Number.isSafeInteger(declared) || declared < 1 || declared > bin.readUInt32LE(0) || bin.readUInt32LE(0) - declared > 3) throw new Error('INVALID_GLB_BIN')
     const animated = !!doc.animations?.length || !!doc.skins?.length || doc.meshes.some((mesh: { primitives?: Array<{ targets?: unknown[] }> }) => mesh.primitives?.some((primitive) => !!primitive.targets?.length))
-    return { bytes: info.size, animated }
+    const features = ['animations','skins','materials','images','textures'].map(key=>{
+      if(doc[key]!==undefined&&!Array.isArray(doc[key]))throw new Error('INVALID_GLB_CONTENT')
+      return doc[key]?.length??0
+    })
+    return { bytes: info.size, animated, features }
   } finally { await handle.close() }
 }
 export async function verifyGlb(path: string, maxBytes: number) {

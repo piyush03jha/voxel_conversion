@@ -1,3 +1,4 @@
+import { LOCAL_MAX_BYTES } from './browser-route'
 import { partBytes } from '../../../../../packages/shared/src/upload'
 import type { CompressionLevel, ModelFormat } from './compatibility'
 
@@ -7,19 +8,42 @@ export type JobSession = { id: string; token: string; expiresAt: number }
 export type Session = JobSession & { reused?:boolean; uploadExpiresAt?: number; multipart?: {partSize:number;partCount:number}; uploadUrl: string; uploadHeaders: Record<string,string> }
 export type JobStatus = { status: string; previewKind?: 'GLB' | 'PNG' | null; position?: number | null; etaSeconds?: number | null; progress?: number | null; originalBytes?: number; convertedBytes?: number | null; outputBytes?: number | null; reductionPercent?: number | null; compressionReductionPercent?: number | null; warning?: string | null; error?: string | null }
 
+class ApiError extends Error {
+  readonly status:number
+  constructor(message:string,status:number){super(message);this.status=status}
+}
 async function request<T>(path: string, options: RequestInit = {}, timeoutMs = 20000): Promise<T> {
   const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
   const response = await fetch(API_BASE + path, { ...options, signal, cache:'no-store', credentials:'omit' })
   if (!response.ok) {
     const body = await response.json().catch(()=>({}))
-    throw new Error(typeof body.message === 'string' ? body.message : 'Conversion service returned HTTP ' + response.status)
+    throw new ApiError(typeof body.message === 'string' ? body.message : 'Conversion service returned HTTP ' + response.status,response.status)
   }
   return response.json() as Promise<T>
 }
 export const health = (signal: AbortSignal) => request<Health>('/health', {signal})
 function auth(session: JobSession) { return {Authorization:'Bearer '+session.token} }
 const jobPath = (session: JobSession) => '/jobs/'+encodeURIComponent(session.id)
-export const createSession = (file:File,output:ModelFormat,compression:CompressionLevel,signal:AbortSignal, purpose: 'conversion' | 'preview' = 'conversion') => request<Session>('/jobs/uploads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:file.name,size:file.size,outputFormat:output,compression,color:null,purpose}),signal})
+export const createSession = (file:File,output:ModelFormat,compression:CompressionLevel,signal:AbortSignal, purpose: 'conversion' | 'preview' = 'conversion',targetBytes?:number) => request<Session>('/jobs/uploads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:file.name,size:file.size,outputFormat:output,compression,color:null,purpose,targetBytes}),signal})
+// Only the identical File object in this tab can reuse a preview source.
+const sources = new WeakMap<File,JobSession>()
+export function rememberSource(file:File,session:JobSession){
+  sources.set(file,session)
+}
+export async function conversionSession(file:File,output:ModelFormat,compression:CompressionLevel,signal:AbortSignal,targetBytes?:number){
+  const source=sources.get(file)
+  if(source && source.expiresAt>Date.now()){
+    try{
+      return await request<Session>(jobPath(source)+'/reuse',{method:'POST',signal,
+        headers:{...auth(source),'Content-Type':'application/json'},
+        body:JSON.stringify({filename:file.name,size:file.size,outputFormat:output,compression,color:null,targetBytes})},90000)
+    }catch(error){
+      if(!(error instanceof ApiError) || ![404,409].includes(error.status))throw error
+      sources.delete(file)
+    }
+  }
+  return createSession(file,output,compression,signal,'conversion',targetBytes)
+}
 export const submit = (session:JobSession,signal:AbortSignal) => request<JobStatus>(jobPath(session)+'/submit',{method:'POST',headers:auth(session),signal},90000)
 export const status = (session:JobSession,signal:AbortSignal) => request<JobStatus>(jobPath(session),{headers:auth(session),signal})
 export const cancel = (session:JobSession) => request<JobStatus>(jobPath(session),{method:'DELETE',headers:auth(session)})
@@ -110,7 +134,7 @@ export function wait(ms:number,signal:AbortSignal) {
 }
 
 export async function fetchPreview(session:JobSession,expectedBytes:number,signal:AbortSignal):Promise<Blob>{
-  const max=10*1024*1024
+  const max=Math.max(10*1024*1024,LOCAL_MAX_BYTES)
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<1||expectedBytes>max)throw new Error('Preview size limit')
   const signed=await request<{url:string}>(jobPath(session)+'/download',{headers:auth(session),signal})
   const response=await fetch(signed.url,{signal:AbortSignal.any([signal,AbortSignal.timeout(30000)]),credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer'})

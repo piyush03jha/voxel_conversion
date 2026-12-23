@@ -21,6 +21,7 @@ parser.add_argument("--package-output", action="store_true")
 parser.add_argument("--package-root")
 parser.add_argument("--compression", default="None")
 parser.add_argument("--candidate")
+parser.add_argument("--target-bytes",type=int)
 parser.add_argument("--preview", action="store_true")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
@@ -546,7 +547,7 @@ try:
             verify_usd_dependencies(args.output,os.path.dirname(args.output))
         if args.candidate and args.compression != "None":
             try:
-                if args.target == "3MF" or compress_scene(args.compression):
+                if args.target == "3MF" or compress_scene(args.compression,args.target_bytes,os.path.getsize(args.output)):
                     export_scene(args.target, args.candidate, args.compression)
             except Exception:
                 # Baseline is already complete. Never publish a partial candidate.

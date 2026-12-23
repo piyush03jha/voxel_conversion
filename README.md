@@ -60,3 +60,5 @@ Single-model folders and ZIP packages: [/package](/package), [/compress/package]
 STL dimensions: [millimetre unit convention and regression tests](docs/stl-units.md).
 
 Contextual printing links and static format guides: [Voxel3D referrals and deployment](docs/voxel-referrals.md).
+
+See [pipeline updates](docs/pipeline.md) for current processing routes, resource policies, and local inspection tools. These settings supersede older phase notes.

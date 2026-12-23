@@ -9,7 +9,7 @@ import { compileFixtures } from './test-compiler.mjs'
 const require = createRequire(import.meta.url)
 const temp = await mkdtemp(join(tmpdir(),'formshift-browser-test-'))
 try {
-  compileFixtures(temp, ["src/features/converter/mesh-codec.ts","src/features/converter/preview-codec.ts","src/features/converter/browser-route.ts"])
+  compileFixtures(temp, ["src/features/converter/analysis.ts","src/features/converter/mesh-codec.ts","src/features/converter/preview-codec.ts","src/features/converter/browser-route.ts"])
   const {preparePreview}=require(join(temp,'apps/web/src/features/converter/preview-codec.js'))
   const {convertBytes}=require(join(temp,'apps/web/src/features/converter/mesh-codec.js'))
   const {browserRoute,LOCAL_MAX_BYTES}=require(join(temp,'apps/web/src/features/converter/browser-route.js'))
@@ -18,6 +18,21 @@ try {
   const stl=encode('solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n')
   const obj=encode('v 0 0 0\nv 0.001 0 0\nv 0 0 -0.001\nf 1 2 3\n')
   const ply=encode('ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n0.001 0 0\n0 0.001 0\n3 0 1 2\n')
+  const {readMesh,resizedMesh}=require(join(temp,'apps/web/src/features/converter/mesh-codec.js'))
+  const {inspectMesh}=require(join(temp,'apps/web/src/features/converter/analysis.js'))
+  const inputMesh=readMesh(stl,'STL')
+  assert.equal(inspectMesh(inputMesh).topology.open,3)
+  assert.equal(inspectMesh(inputMesh).volume,null)
+  const tetra=readMesh(encode('v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n'),'OBJ')
+  const report=inspectMesh(tetra)
+  assert.equal(report.topology.open,0)
+  assert.equal(report.topology.parts,1)
+  assert.ok(Math.abs(report.volume-1e9/6)<0.01)
+  const resized=readMesh(await resizedMesh(tetra,[2,3,4]).arrayBuffer(),'STL')
+  assert.deepEqual(inspectMesh(resized).dimensions,[2000,3000,4000])
+  const painted=await resizedMesh(inputMesh,[1,1,1],'#ff0000').arrayBuffer()
+  const material=JSON.parse(new TextDecoder().decode(new Uint8Array(painted,20,new DataView(painted).getUint32(12,true)))).materials[0]
+  assert.deepEqual(material.pbrMetallicRoughness.baseColorFactor,[1,0,0,1])
   const expected=['STL','OBJ','PLY','GLB','GLTF']
   for(const [input,bytes] of [['STL',stl],['OBJ',obj],['PLY',ply]]){
     for(const output of expected){

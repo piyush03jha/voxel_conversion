@@ -18,13 +18,18 @@ def need_mesh():
     if not mesh_objects():
         raise RuntimeError("No exportable mesh faces")
 
-def compress_scene(level):
+def compress_scene(level, target_bytes=None, baseline_bytes=None):
     # Static mesh outputs only. Do not decimate animated/skinned/morph scenes.
     if any(o.type == "ARMATURE" or o.animation_data or
            (o.type == "MESH" and (o.data.shape_keys or o.data.animation_data))
            for o in bpy.context.scene.objects):
         return False
     ratio = {"Low": 0.85, "Medium": 0.60, "High": 0.30}[level]
+    if target_bytes and baseline_bytes:
+        # Single bounded pass, retain at least 30% of faces even for tiny targets.
+        ratio = min(1.0, max(0.30, 0.98 * target_bytes / baseline_bytes))
+        if ratio == 1.0:
+            return False
     need_mesh()
     for obj in mesh_objects():
         if len(obj.data.polygons) < 20:

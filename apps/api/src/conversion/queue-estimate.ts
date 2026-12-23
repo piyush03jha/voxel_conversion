@@ -4,7 +4,7 @@ export function estimateWaitSeconds(position: number, workers: number, samplesMs
   if (!Number.isSafeInteger(position) || position < 1 || position > 100 ||
       !Number.isSafeInteger(workers) || workers < 1 || workers > 100 ||
       activeElapsedMs.length > workers || activeElapsedMs.some(n => !Number.isFinite(n) || n < 0)) return null
-  const samples = samplesMs.filter(n => Number.isFinite(n) && n > 0 && n <= 900000).sort((a,b)=>a-b)
+  const samples = samplesMs.filter(n => Number.isFinite(n) && n > 0 && n <= 3600000).sort((a,b)=>a-b)
   if (samples.length < 3) return null
   const middle = Math.floor(samples.length/2)
   const typical = samples.length % 2 ? samples[middle] : (samples[middle-1]+samples[middle])/2

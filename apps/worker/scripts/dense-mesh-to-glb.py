@@ -225,7 +225,7 @@ PLY_TYPES = {
 }
 
 
-def read_ply(path):
+def read_ply(path, triangles_only=False):
     with open(path, "rb") as f:
         if f.readline().strip() != b"ply":
             raise Invalid("not a PLY file")
@@ -296,6 +296,8 @@ def read_ply(path):
                 else:
                     faces = ply_binary_faces(f, count, end, ct, it)
                 for ids in faces:
+                    if triangles_only and len(ids) != 3:
+                        raise Unsupported("polygon triangulation requires Blender")
                     if any(k < 0 or k >= nv for k in ids):
                         raise Invalid("PLY face references a missing vertex")
                     for i in range(1, len(ids) - 1):

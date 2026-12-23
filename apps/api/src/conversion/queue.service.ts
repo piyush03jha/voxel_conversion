@@ -6,7 +6,7 @@ import type { ConversionJobData, ConversionJobResult } from '../../../../package
 import { bundleInputKey,packageOutputEntry } from '../../../../packages/shared/src/batch'
 import { SINGLE_PUT_THRESHOLD, multipartPlan, partBytes, PART_URL_BATCH } from '../../../../packages/shared/src/upload'
 import { getCompressionLevels } from '../../../../packages/shared/src/compatibility'
-import { QUEUE_NAME, WORKER_HEARTBEATS, isWorkerRoute } from '../../../../packages/shared/src/jobs'
+import { QUEUE_NAME, WORKER_HEARTBEATS, isWorkerRoute, reservedBytes, cancelKey } from '../../../../packages/shared/src/jobs'
 import { jobOutputKey, previewKind, PREVIEW_MAX_BYTES } from '../../../../packages/shared/src/preview'
 import { estimateWaitSeconds } from './queue-estimate'
 import { settings } from './config'
@@ -26,10 +26,13 @@ interface Session extends UploadRequest {
   downloadName?:string
   multipart?: { uploadId:string; partSize:number; partCount:number }
 }
+function routeKey(data:ConversionJobData){
+  return [data.purpose,data.inputFormat,data.outputFormat,data.originalBytes>32*1024**2?'large':'small'].join('/')
+}
 const prefix = 'formshift:{sessions}:'
 const slots = prefix + 'slots'
 const due = prefix + 'due'
-const reservedBytes = prefix + 'reserved-input-bytes'
+const inputDue = prefix + 'input-due'
 const sessionKey = (id: string) => prefix + 'session:' + id
 const batchKey = (id:string) => prefix+'batch:'+id
 const batchActive = (id:string) => prefix+'batch-active:'+id
@@ -68,7 +71,7 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>
   private sweepTask?: Promise<void>
   private closing = false
-  private estimateCache?: { at: number; samples: number[]; activeElapsed: number[]; workers: number }
+  private estimateCache?: { at: number; samples: number[]; routes:Map<string,number[]>; activeElapsed: number[]; workers: number }
   private estimateTask?: Promise<void>
   constructor(private readonly storage: StorageService) {}
 
@@ -147,7 +150,37 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
     await redis.set(batchKey(id),JSON.stringify({hash:tokenHash(token),operation,expiresAt}),'EX',this.config.retentionSeconds)
     return {id,token,expiresAt}
   }
-  async createBatchUpload(id:string,body:unknown,authorization?:string){
+  private async clientRate(ip:string) {
+    const count = Number(await this.ready().redis.eval(RATE,1,prefix+'client:'+tokenHash(ip)))
+    if(count>this.config.clientLimit)throw new HttpException('Too many uploads. Retry in one minute.',429)
+  }
+  async singleUpload(body:unknown,ip:string) {
+    await this.clientRate(ip)
+    return this.create(body)
+  }
+  async reuse(id:string,body:unknown,authorization?:string) {
+    const parent=await this.authorized(id,authorization)
+    const request=validateUpload(body)
+    const job=await this.ready().queue.getJob(id)
+    if(parent.batchId || parent.cancelled || parent.purpose!=='preview' || request.purpose==='preview'
+       || request.bundleEntry || request.packageOutput || parent.inputFormat!==request.inputFormat
+       || parent.originalBytes!==request.originalBytes || parent.expiresAt<=Date.now()
+       || !job || await job.getState()!=='completed') throw new ConflictException('Preview source expired')
+    const object=await this.storage.head(parent.inputKey)
+    if(!object?.ETag || object.ETag!==job.data.etag || object.ContentLength!==parent.originalBytes)
+      throw new ConflictException('Preview source expired')
+    const child=await this.create(body,true)
+    try {
+      const session=await this.authorized(child.id,'Bearer '+child.token)
+      await this.storage.copy(parent.inputKey,session.inputKey,object.ETag)
+      return {...child,reused:true}
+    } catch(error) {
+      await this.cancel(child.id,'Bearer '+child.token).catch(()=>undefined)
+      throw error
+    }
+  }
+  async createBatchUpload(id:string,body:unknown,authorization?:string,ip?:string){
+    if(ip)await this.clientRate(ip)
     const {redis,queue}=this.ready()
     if(!/^[0-9a-f-]{36}$/.test(id))throw new NotFoundException('Batch not found')
     const raw=await redis.get(batchKey(id)),token=authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
@@ -202,7 +235,7 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
       inputKey: bundleInputKey(id,request.inputFormat,request.bundleEntry),
       outputKey: jobOutputKey(id, request.inputFormat, request.outputFormat, request.purpose,request.packageOutput),
       uploadUntil: now + uploadSeconds * 1000,
-      expiresAt: now + this.config.retentionSeconds * 1000,
+      expiresAt: now + (uploadSeconds + this.config.retentionSeconds) * 1000,
     }
     // Reserve before returning a signed URL, including uploads that never submit.
     const ok = await redis.eval(RESERVE, 5, slots, due, sessionKey(id), reservedBytes, batchActive(batchId??id), this.config.capacity, id, JSON.stringify(session), session.uploadUntil + 60000, request.originalBytes, this.config.storageBudgetBytes,batchId?'1':'0')
@@ -240,7 +273,8 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
   }
   private async markCancelled(s: Session) {
     const { redis } = this.ready()
-    await redis.multi().set(sessionKey(s.id), JSON.stringify({ ...s, cancelled: true })).zadd(due, s.uploadUntil + 60000, s.id).exec()
+    await redis.multi().set(sessionKey(s.id), JSON.stringify({ ...s, cancelled: true }))
+      .srem(slots,s.id).zadd(due, s.multipart ? Date.now() : s.uploadUntil + 60000, s.id).exec()
   }
   async submit(id: string, authorization?: string) {
     await this.authorized(id, authorization)
@@ -266,22 +300,23 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException('Uploaded file size does not match the declared size')
       }
       // Extend cleanup deadline before publishing; retry with the same job id is idempotent.
-      await redis.zadd(due, s.expiresAt, id)
+      s.expiresAt = Math.min(s.expiresAt,Date.now()+this.config.retentionSeconds*1000)
+      await redis.multi().set(sessionKey(id),JSON.stringify(s)).zadd(due,s.expiresAt,id).exec()
       try { await queue.add('convert', {
         purpose: s.purpose ?? 'conversion', ...(s.bundleEntry?{bundleEntry:s.bundleEntry}:{}), ...(s.packageOutput?{packageOutput:true}:{}), inputKey: s.inputKey, outputKey: s.outputKey, inputFormat: s.inputFormat, outputFormat: s.outputFormat,
         originalBytes: s.originalBytes, compression: s.compression, color: s.color,
-        etag: object.ETag, expiresAt: s.expiresAt,
-      }, { jobId: id, ...(s.purpose === 'preview' ? { priority: 10 } : {}) }) } catch (error) {
+        targetBytes:s.targetBytes, storageBudgetBytes:this.config.storageBudgetBytes, etag: object.ETag, expiresAt: s.expiresAt,
+      }, { jobId: id, priority: s.purpose==='preview'?10:s.originalBytes>SINGLE_PUT_THRESHOLD?4:2 }) } catch (error) {
         // Revisit quickly even if Redis accepted the job before the connection failed.
         // The sweeper checks actual BullMQ state before deleting any input.
         await redis.zadd(due, Math.max(Date.now() + 60000, s.uploadUntil + 60000), id).catch(() => undefined)
         throw error
       }
       const published = await queue.getJob(id)
-      return { id, status: published ? await published.getState() : 'waiting' }
+      return { id, status: published ? await published.getState() : 'waiting', expiresAt:s.expiresAt }
     })
   }
-  private async waitingEstimate(position: number) {
+  private async waitingEstimate(position:number,route:string) {
     if (this.config.queueTestMode) return null
     const now = Date.now()
     if (!this.estimateCache || now - this.estimateCache.at >= 10000) {
@@ -290,13 +325,20 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
         const [completed, active, workers] = await Promise.all([queue.getCompleted(0,49),queue.getActive(0,99),this.workerCount()])
         const at=Date.now()
         const samples=completed.flatMap(job => job.data.purpose !== 'preview' && typeof job.processedOn==='number' && typeof job.finishedOn==='number' && job.finishedOn<=at && at-job.finishedOn<=3600000 ? [job.finishedOn-job.processedOn] : [])
-        this.estimateCache={at,samples,workers,activeElapsed:active.map(job=>typeof job.processedOn==='number'?Math.max(0,at-job.processedOn):NaN)}
+        const routes=new Map<string,number[]>()
+        for(const job of completed){
+          if(!job.processedOn || !job.finishedOn || at-job.finishedOn>3600000)continue
+          const key=routeKey(job.data)
+          routes.set(key,[...(routes.get(key)??[]),job.finishedOn-job.processedOn])
+        }
+        this.estimateCache={at,samples,routes,workers,activeElapsed:active.map(job=>typeof job.processedOn==='number'?Math.max(0,at-job.processedOn):NaN)}
       })().catch(()=>{this.estimateCache=undefined}).finally(()=>{this.estimateTask=undefined})
       await this.estimateTask
     }
     const cache=this.estimateCache
     if(!cache)return null
-    return estimateWaitSeconds(position,cache.workers,cache.samples,cache.activeElapsed)
+    const matched=cache.routes.get(route)??[]
+    return estimateWaitSeconds(position,cache.workers,matched.length>=3?matched:cache.samples,cache.activeElapsed)
   }
   async status(id: string, authorization?: string) {
     const s = await this.authorized(id, authorization)
@@ -305,18 +347,19 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
     const { queue } = this.ready()
     const job = await queue.getJob(id)
     if (!job) return { id, status: Date.now() >= s.uploadUntil ? 'expired' : 'awaiting-upload', originalBytes: s.originalBytes }
-    const state = await job.getState()
+    const rawState = await job.getState()
+    const state = rawState==='prioritized'?'waiting':rawState
     // Queue position and approximate time to start, based on recent completed jobs.
     let position: number | null = null
     if (state === 'waiting') {
-      const waiting = await queue.getWaiting(0, this.config.capacity - 1)
+      const waiting = [...await queue.getWaiting(0,this.config.capacity-1), ...await queue.getPrioritized(0,this.config.capacity-1)]
       const index = waiting.findIndex((item) => item.id === id)
       if (index >= 0) position = index + 1
     }
-    const etaSeconds = position === null ? null : await this.waitingEstimate(position)
+    const etaSeconds = position === null ? null : await this.waitingEstimate(position,routeKey(job.data))
     const outputBytes = state === 'completed' && Number.isSafeInteger(job.returnvalue?.outputBytes) && job.returnvalue.outputBytes > 0 ? job.returnvalue.outputBytes : null
     const convertedBytes = state === 'completed' && Number.isSafeInteger(job.returnvalue?.convertedBytes) && job.returnvalue.convertedBytes > 0 ? job.returnvalue.convertedBytes : null
-    return { id, status: state, outputFormat: s.outputFormat, previewKind: s.purpose === 'preview' ? previewKind(s.inputFormat) : null, position, etaSeconds, convertedBytes, compressionApplied: state === 'completed' ? job.returnvalue?.compressionApplied ?? false : null, warning: state === 'completed' ? job.returnvalue?.warning ?? null : null, compressionReductionPercent: outputBytes !== null && convertedBytes !== null ? Math.round((1 - outputBytes / convertedBytes) * 10000) / 100 : null, error: state === 'failed' ? (s.purpose === 'preview' ? 'Preview failed. The model may be unsupported or too complex.' : (job.failedReason === 'WORKER_DISK_CAPACITY' ? 'Not enough temporary disk space on the worker for this model.' : job.failedReason === 'JOB_DEADLINE_OR_INTERRUPTED' ? 'Processing exceeded the worker time limit or was interrupted.' : job.failedReason === 'PROCESS_RESOURCE_LIMIT' ? 'Worker process stopped at a resource limit. Try a less complex model or increase the worker budget.' : job.failedReason === 'INVALID_OR_COMPLEX_MODEL' ? 'Model could not be imported or exceeds the configured geometry limits.' : 'Conversion failed. Check the input file, missing dependencies or model complexity.')) : null, progress: typeof job.progress === 'number' ? job.progress : null, originalBytes: s.originalBytes, outputBytes, reductionPercent: outputBytes === null ? null : Math.round((1 - outputBytes / s.originalBytes) * 10000) / 100 }
+    return { id, status: state, outputFormat: s.outputFormat, previewKind: s.purpose === 'preview' ? previewKind(s.inputFormat) : null, position, etaSeconds, convertedBytes, compressionApplied: state === 'completed' ? job.returnvalue?.compressionApplied ?? false : null, warning: state === 'completed' ? job.returnvalue?.warning ?? null : null, compressionReductionPercent: outputBytes !== null && convertedBytes !== null ? Math.round((1 - outputBytes / convertedBytes) * 10000) / 100 : null, error: state === 'failed' ? (s.purpose === 'preview' ? 'Preview failed. The model may be unsupported or too complex.' : (job.failedReason === 'OUTPUT_CAPACITY' ? 'Temporary storage is full. Retry later.' : job.failedReason === 'INVALID_OUTPUT' ? 'Output validation failed. Try another format or a smaller model.' : job.failedReason === 'WORKER_DISK_CAPACITY' ? 'Not enough temporary disk space on the worker for this model.' : job.failedReason === 'JOB_DEADLINE_OR_INTERRUPTED' ? 'Processing exceeded the worker time limit or was interrupted.' : job.failedReason === 'PROCESS_RESOURCE_LIMIT' ? 'Worker process stopped at a resource limit. Try a less complex model or increase the worker budget.' : job.failedReason === 'INVALID_OR_COMPLEX_MODEL' ? 'Model could not be imported or exceeds the configured geometry limits.' : 'Conversion failed. Check the input file, missing dependencies or model complexity.')) : null, progress: typeof job.progress === 'number' ? job.progress : null, originalBytes: s.originalBytes, outputBytes, reductionPercent: outputBytes === null ? null : Math.round((1 - outputBytes / s.originalBytes) * 10000) / 100 }
   }
   async cancel(id: string, authorization?: string) {
     await this.authorized(id, authorization)
@@ -327,6 +370,11 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
       const job = await queue.getJob(id)
       if (job) {
         const state = await job.getState()
+        if(state==='active'){
+          await this.ready().redis.set(cancelKey(id),'1','EX',3700)
+          await this.markCancelled(s)
+          return {id,status:'cancelled'}
+        }
         const releasablePreview = s.purpose === 'preview' && ['completed', 'failed'].includes(state)
         if (!releasablePreview && !['waiting', 'delayed', 'paused', 'prioritized'].includes(state)) throw new ConflictException('Only waiting jobs or finished preview jobs can be released')
         try { await job.remove() } catch { throw new ConflictException('Job already started; cancellation unavailable') }
@@ -393,7 +441,7 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
           }
           // A job may have been added but the HTTP request failed. Preserve until expiry.
           if (s && job && !s.cancelled && Date.now() < s.expiresAt) {
-            await redis.zadd(due, s.expiresAt, id)
+            await redis.zadd(due,s.expiresAt,id)
             return
           }
           if (job) await job.remove()
@@ -402,16 +450,44 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
             await this.storage.remove(s.inputKey)
             await this.storage.remove(s.outputKey)
           }
-          await redis.multi().del(sessionKey(id)).hdel(reservedBytes,id).srem(slots, id).zrem(due, id).exec()
+          await redis.multi().del(sessionKey(id),cancelKey(id)).zrem(inputDue,id).hdel(reservedBytes,id).srem(slots, id).zrem(due, id).exec()
         })
       } catch { /* another replica owns the lock or cleanup failed; retry next pass */ }
     }
     // Free capacity for completed/failed jobs, retain their metadata until expiry.
+    // Promote long-waiting jobs once, preserving FIFO among equally aged jobs.
+    for(const job of await queue.getPrioritized(0,this.config.capacity-1)){
+      if(job.priority>1 && Date.now()-job.timestamp>=120000){
+        await job.changePriority({priority:1}).catch(()=>undefined)
+      }
+    }
     const reserved = await redis.smembers(slots)
     for (const id of reserved) {
       if (this.closing) break
       const job = await queue.getJob(id)
-      if (job && ['completed', 'failed'].includes(await job.getState())) await redis.srem(slots, id)
+      if (!job || !['completed','failed'].includes(await job.getState())) continue
+      await this.lock(id,async()=>{
+        const s=await this.read(id)
+        if(!s || s.cancelled || !await redis.sismember(slots,id))return
+        const safeAt=s.multipart ? Date.now() : s.uploadUntil+60000
+        const tx=redis.multi().srem(slots,id)
+        if(!s.batchId && s.purpose!=='preview')tx.zadd(inputDue,safeAt,id)
+        if(!s.batchId && (s.purpose==='preview'||job.failedReason)){
+          const releaseAt=Math.min(s.expiresAt, Date.now()+(job.failedReason?300000:900000))
+          s.expiresAt=releaseAt
+          tx.set(sessionKey(id),JSON.stringify(s)).zadd(due,Math.max(safeAt,releaseAt),id)
+        }
+        await tx.exec()
+      }).catch(()=>this.log.warn('Reservation cleanup will retry'))
+    }
+    for(const id of await redis.zrangebyscore(inputDue,'-inf',Date.now(),'LIMIT',0,100)){
+      await this.lock(id,async()=>{
+        if(await redis.zscore(inputDue,id)===null)return
+        const s=await this.read(id)
+        if(!s){await redis.zrem(inputDue,id);return}
+        await this.storage.remove(s.inputKey)
+        await redis.multi().hincrby(reservedBytes,id,-s.originalBytes).zrem(inputDue,id).exec()
+      }).catch(()=>this.log.warn('Input cleanup will retry'))
     }
   }
   async onModuleDestroy() {

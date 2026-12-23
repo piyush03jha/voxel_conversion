@@ -67,3 +67,25 @@ test('package output key follows package operation',()=>{
   assert.doesNotThrow(()=>checkJob(id,compressed,1000))
   assert.throws(()=>checkJob(id,{...compressed,outputKey:good.outputKey},1000))
 })
+
+test('single GLB compression measures the original and retains it if the optimizer fails', async()=>{
+  const {convertJob}=await import('./process')
+  const dir=await mkdtemp(join(tmpdir(),'formshift-glb-'))
+  try{
+    const path=join(dir,'input.glb')
+    const json=JSON.stringify({asset:{version:'2.0'},meshes:[{primitives:[]}],buffers:[{byteLength:4}]})
+    const size=Math.ceil(json.length/4)*4
+    const bytes=Buffer.alloc(32+size)
+    bytes.write('glTF');bytes.writeUInt32LE(2,4);bytes.writeUInt32LE(bytes.length,8)
+    bytes.writeUInt32LE(size,12);bytes.write('JSON',16);bytes.write(json.padEnd(size),20)
+    bytes.writeUInt32LE(4,20+size);bytes.write('BIN',24+size)
+    await writeFile(path,bytes)
+    const config={sandbox:'trusted-local',python:'python3',scriptsDir:join(process.cwd(),'../worker/scripts'),
+      optimizer:'/bin/false',maxOutputBytes:1024,threads:1,timeoutMs:10000,optimizerTimeoutMs:5000,memoryMb:128,
+      maxTriangles:100,maxCells:100,maxArchiveMb:512,optimizerHeapMb:128} as import('./config').WorkerConfig
+    const result=await convertJob(config,dir,path,'GLB','GLB','Low',new AbortController().signal)
+    assert.equal(result.path,path)
+    assert.equal(result.convertedBytes,bytes.length)
+    assert.equal(result.compressionApplied,false)
+  }finally{await rm(dir,{recursive:true,force:true})}
+})

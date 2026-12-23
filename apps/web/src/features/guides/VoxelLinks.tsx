@@ -1,5 +1,5 @@
 // No tracking scripts, uploads, filenames, model IDs, or session tokens leave Formshift.
-type Placement='footer'|'navigation'|'conversion_result'|'compression_result'|'package_result'|'batch_result'
+type Placement='print_check'|'footer'|'navigation'|'conversion_result'|'compression_result'|'package_result'|'batch_result'
 function voxelUrl(placement:Placement,custom=false){
   const url=new URL(custom?'https://voxel3d.org/custom':'https://voxel3d.org/')
   url.searchParams.set('utm_source','formshift')

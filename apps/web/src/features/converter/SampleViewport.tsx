@@ -13,7 +13,7 @@ class PreviewBoundary extends Component<{ children: ReactNode }, { failed: boole
   }
 }
 
-export default function SampleViewport({ file }: { file: File | null }) {
+export default function SampleViewport({ file,sync,wire }: { file: File | null;sync?:EventTarget;wire?:boolean }) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const [shouldLoadScene, setShouldLoadScene] = useState(false)
 
@@ -33,7 +33,7 @@ export default function SampleViewport({ file }: { file: File | null }) {
       {shouldLoadScene ? (
         <PreviewBoundary key={file ? file.name + file.size + file.lastModified : 'sample'}>
           <Suspense fallback={<div className="scene-loading">Loading 3D scene…</div>}>
-            <ThreeScene file={file} />
+            <ThreeScene file={file} sync={sync} wire={wire}/>
           </Suspense>
         </PreviewBoundary>
       ) : <div className="scene-loading">3D scene loads when you reach the preview</div>}

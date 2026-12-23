@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { estimateWaitSeconds } from './conversion/queue-estimate'
 
 test('estimates start time from actual processing samples and worker occupancy',()=>{
+  assert.equal(estimateWaitSeconds(2,1,[1000000,1200000,1500000],[]),1200)
   const samples=[30000,60000,90000]
   assert.equal(estimateWaitSeconds(1,2,samples,[10000,20000]),40)
   assert.equal(estimateWaitSeconds(3,2,samples,[10000,20000]),100)

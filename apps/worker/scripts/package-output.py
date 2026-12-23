@@ -18,6 +18,10 @@ def pack(root,output,entry,limit):
             total+=path.stat().st_size
             if total>limit:raise ValueError("output capacity")
             z.write(path,path.relative_to(root).as_posix())
+    with zipfile.ZipFile(output) as archive:
+        if entry not in archive.namelist() or archive.testzip() is not None:
+            raise ValueError("invalid packaged output")
+
 def repack(source,output,entry,level):
     with zipfile.ZipFile(source) as src,zipfile.ZipFile(output,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=int(level),allowZip64=True) as dst:
         if entry not in src.namelist():raise ValueError("missing root")

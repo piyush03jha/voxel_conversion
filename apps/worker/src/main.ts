@@ -4,7 +4,7 @@ import { mkdtemp, rm, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import Redis from 'ioredis'
 import { Worker } from 'bullmq'
-import { QUEUE_NAME, WORKER_HEARTBEATS } from '../../../packages/shared/src/jobs'
+import { QUEUE_NAME, WORKER_HEARTBEATS, cancelKey, reservedBytes, reserveOutput } from '../../../packages/shared/src/jobs'
 import type { ConversionJobData, ConversionJobResult } from '../../../packages/shared/src/jobs'
 import { workerConfig } from './config'
 import { checkJob } from './contract'
@@ -15,7 +15,7 @@ async function main() {
   const config = workerConfig()
   if (process.platform !== 'linux') throw new Error('Use a Linux or Docker worker')
   await access(config.workRoot, constants.W_OK)
-  for (const script of ['validate-stl.py', 'validate-input.py', 'dense-mesh-to-glb.py', 'threemf-to-glb.py', 'blender-convert.py', 'export_handlers.py', 'embed-gltf.py', 'verify-output.py', 'preview_mesh.py', 'stream-stl-glb.py', 'repack-3mf.py', 'extract-bundle.py','package-output.py']) await access(join(config.scriptsDir, script), constants.R_OK)
+  for (const script of ['repack-gltf.py', 'direct-mesh.py', 'validate-stl.py', 'validate-input.py', 'dense-mesh-to-glb.py', 'threemf-to-glb.py', 'blender-convert.py', 'export_handlers.py', 'embed-gltf.py', 'verify-output.py', 'preview_mesh.py', 'stream-stl-glb.py', 'repack-3mf.py', 'extract-bundle.py','package-output.py']) await access(join(config.scriptsDir, script), constants.R_OK)
   // Verify executable availability before announcing a worker.
   const { spawnSync } = await import('node:child_process')
   for (const executable of ['prlimit', config.python, config.blender, config.optimizer, 'pdftocairo', 'rsvg-convert', ...(config.sandbox === 'bwrap' ? ['bwrap'] : [])]) {
@@ -40,6 +40,15 @@ async function main() {
     const controller = new AbortController()
     active = controller
     const timer = setTimeout(() => controller.abort(), budget)
+    let checking = false
+    const cancellation = setInterval(async () => {
+      if (checking || controller.signal.aborted) return
+      checking = true
+      try {
+        if (await heartbeatRedis.exists(cancelKey(job.id!))) controller.abort()
+      } catch { controller.abort() }
+      finally { checking = false }
+    }, 1500)
     let dir: string | undefined
     // Race progress/lock calls against the job deadline even if Redis is reconnecting.
     function bounded<T>(operation: Promise<T>): Promise<T> {
@@ -64,12 +73,19 @@ async function main() {
       const uploaded = join(dir, 'input.' + (job.data.bundleEntry?'zip':job.data.inputFormat.toLowerCase()))
       await bounded(job.updateProgress(5))
       await downloadInput(storage, config, job.data, uploaded, controller.signal)
+      await bounded(job.updateProgress(15))
       const input=job.data.bundleEntry?await unpackBundle(config,dir,uploaded,job.data.bundleEntry,controller.signal):uploaded
       await bounded(job.updateProgress(25))
-      const result = job.data.purpose === 'preview' ? await createPreview(config, dir, input, job.data.inputFormat, controller.signal,!!job.data.bundleEntry) : job.data.packageOutput ? job.data.compression!=='None'&&job.data.bundleEntry ? await compressPackage(config,dir,uploaded,job.data.bundleEntry,job.data.compression,controller.signal) : await exportPackage(config,dir,input,job.data.inputFormat,job.data.outputFormat,controller.signal,!!job.data.bundleEntry) : await convertJob(config, dir, input, job.data.inputFormat, job.data.outputFormat, job.data.compression, controller.signal,!!job.data.bundleEntry)
+      const result = job.data.purpose === 'preview' ? await createPreview(config, dir, input, job.data.inputFormat, controller.signal,!!job.data.bundleEntry) : job.data.packageOutput ? job.data.compression!=='None'&&job.data.bundleEntry ? await compressPackage(config,dir,uploaded,job.data.bundleEntry,job.data.compression,controller.signal) : await exportPackage(config,dir,input,job.data.inputFormat,job.data.outputFormat,controller.signal,!!job.data.bundleEntry) : await convertJob(config, dir, input, job.data.inputFormat, job.data.outputFormat, job.data.compression, controller.signal,!!job.data.bundleEntry,job.data.targetBytes)
       controller.signal.throwIfAborted()
       await bounded(job.updateProgress(85))
       await ownLock()
+      if (result.outputBytes > config.maxOutputBytes) throw new Error('INVALID_OUTPUT')
+      if (job.data.storageBudgetBytes !== undefined) {
+        const allowed = await bounded(heartbeatRedis.eval(reserveOutput,1,reservedBytes,job.id!,result.outputBytes,job.data.storageBudgetBytes))
+        if (allowed !== 1) throw new Error('OUTPUT_CAPACITY')
+      }
+      controller.signal.throwIfAborted()
       await uploadOutput(storage, config, job.data, result.path, result.outputBytes, controller.signal)
       controller.signal.throwIfAborted()
       await ownLock()
@@ -80,16 +96,21 @@ async function main() {
       // Persist only a fixed allowlist, not file paths or parser stderr.
       const reason=error instanceof Error?error.message:''
       if(controller.signal.aborted)throw new Error('JOB_DEADLINE_OR_INTERRUPTED')
-      if(['WORKER_DISK_CAPACITY','PROCESS_RESOURCE_LIMIT','INVALID_OR_COMPLEX_MODEL','INVALID_OUTPUT','INVALID_GLB_JSON','INVALID_GLB_CONTENT','INVALID_GLB_BIN','INPUT_CHANGED','INPUT_SIZE_MISMATCH'].includes(reason))throw new Error(reason)
+      if(['OUTPUT_CAPACITY','WORKER_DISK_CAPACITY','PROCESS_RESOURCE_LIMIT','INVALID_OR_COMPLEX_MODEL','INVALID_OUTPUT','INVALID_GLB_JSON','INVALID_GLB_CONTENT','INVALID_GLB_BIN','INPUT_CHANGED','INPUT_SIZE_MISMATCH'].includes(reason))throw new Error(reason)
       throw new Error('CONVERSION_FAILED')
     } finally {
+      clearInterval(cancellation)
       clearTimeout(timer)
       if (dir) await rm(dir, { recursive: true, force: true }).catch(() => console.error('Temporary directory cleanup failed'))
       active = undefined
     }
   }, { connection, concurrency: 1, autorun: false, maxStalledCount: 0, lockDuration: 120000, stalledInterval: 30000 })
   worker.on('error', () => { active?.abort(); console.error('Worker queue error') })
-  worker.on('completed', (job) => console.log('Conversion completed', job.id))
+  worker.on('completed', job => console.log(JSON.stringify({
+    event:'completed', source:job.data.inputFormat, target:job.data.outputFormat,
+    purpose:job.data.purpose, bytesIn:job.data.originalBytes, bytesOut:job.returnvalue.outputBytes,
+    elapsedMs:(job.finishedOn ?? Date.now())-(job.processedOn ?? Date.now())
+  })))
   worker.on('failed', (job) => console.error('Conversion failed', job?.id ?? 'unknown'))
   let heartbeatTask: Promise<void> | undefined
   let interval: ReturnType<typeof setInterval> | undefined

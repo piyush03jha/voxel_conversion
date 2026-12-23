@@ -12,6 +12,12 @@ const empty:State={busy:false,stage:'Ready',progress:null,position:null,eta:null
 type Pending = { session:Session; name:string; originalBytes:number }
 type Run = { controller:AbortController; session?:Session; submissionStarted:boolean; cancelling:boolean; cancelled:boolean; pause:boolean }
 const terminal = ['completed','failed','expired','cancelled']
+function processingStage(progress?:number|null){
+  if((progress??0)<15)return 'Reading private upload'
+  if((progress??0)<25)return 'Preparing model files'
+  if((progress??0)<85)return 'Processing and verifying geometry'
+  return 'Saving verified output'
+}
 export function useConversion(){
   const [state,setState]=useState<State>(empty)
   const [downloadError,setDownloadError]=useState('')
@@ -76,7 +82,7 @@ export function useConversion(){
         patch(run,{stage:job.status==='cancelled'?'Cancelled':'Conversion '+job.status,error:job.status==='cancelled'?null:job.error??'Conversion '+job.status+'.',canResume:false,serverStatus:job.status,progress:null,position:null,eta:null})
         return
       }
-      patch(run,{stage:job.status==='active'?'Converting on server':job.status==='waiting'?'Waiting in queue':'Job: '+job.status,serverStatus:job.status,progress:job.status==='active'?job.progress??null:null,position:job.position??null,eta:job.etaSeconds??null})
+      patch(run,{stage:job.status==='active'?processingStage(job.progress):job.status==='waiting'?'Waiting in queue':'Job: '+job.status,serverStatus:job.status,progress:job.status==='active'?job.progress??null:null,position:job.position??null,eta:job.etaSeconds??null})
       await api.wait(2500,signal)
     }
   }
@@ -92,7 +98,7 @@ export function useConversion(){
     if(run.session)void api.cancel(run.session).catch(()=>undefined)
     patch(run,{stage:'Conversion not completed',error:error instanceof Error?error.message:'Conversion failed.',fallback:route==='browser',progress:null})
   }
-  async function start(file:File,input:ModelFormat,output:ModelFormat,compression:CompressionLevel,route:Route){
+  async function start(file:File,input:ModelFormat,output:ModelFormat,compression:CompressionLevel,route:Route,targetBytes?:number){
     if(active.current||pending.current||downloadingRef.current)return
     const run=newRun(),signal=run.controller.signal
     setDownloadError('')
@@ -103,11 +109,12 @@ export function useConversion(){
         const blob=await convertLocally(file,input,output,signal)
         patch(run,{stage:'Completed locally',progress:100,result:{name,bytes:blob.size,originalBytes:file.size,convertedBytes:blob.size,warning:input==='GLB'||input==='GLTF'?null:'Geometry-only browser export. Original normals, smoothing groups and advanced scene features are not retained.',blob}})
       }else{
-        const session=await api.createSession(file,output,compression,signal)
+        const session=await api.conversionSession(file,output,compression,signal,targetBytes)
         run.session=session
         signal.throwIfAborted()
-        patch(run,{stage:'Uploading to private storage',progress:0})
-        await api.upload(session,file,signal,percent=>patch(run,{progress:percent}))
+        if(session.reused)patch(run,{stage:'Using uploaded preview source',progress:null})
+        else patch(run,{stage:'Uploading to private storage',progress:0})
+        if(!session.reused)await api.upload(session,file,signal,percent=>patch(run,{progress:percent}))
         signal.throwIfAborted()
         const record:Pending={session,name,originalBytes:file.size}
         pending.current=record

@@ -2,7 +2,6 @@
 Use evaluated triangles in world coordinates, deterministic uniform sampling,
 and write a small glTF 2.0 container without textures or external references.
 """
-import bpy
 import math
 import struct
 import json
@@ -13,6 +12,7 @@ MAX_INSTANCES=512
 MAX_SOURCE_TRIANGLES=8000000
 
 def write_preview(path):
+    import bpy
     deps=bpy.context.evaluated_depsgraph_get()
     instances=[]
     total=0
@@ -66,6 +66,9 @@ def write_preview(path):
             cursor+=count
         finally:
             obj.to_mesh_clear()
+    write_positions(path, positions, lo, hi)
+
+def write_positions(path, positions, lo, hi):
     if not positions or len(positions)//9>MAX_TRIANGLES:
         raise RuntimeError("Preview triangle limit")
     if __import__("sys").byteorder!="little":

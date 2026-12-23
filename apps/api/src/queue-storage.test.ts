@@ -54,3 +54,12 @@ test('package conversion, preview and same-format lossless compression',()=>{
   assert.equal(validateUpload({filename:'a.fbx',size:123,outputFormat:'OBJ',packageOutput:true}).packageOutput,true)
   assert.throws(()=>validateUpload({filename:'a.fbx',size:123,outputFormat:'GLB',packageOutput:true}))
 })
+
+test('size goals only apply to standalone same-format compression',()=>{
+  const request={...good,outputFormat:'STL',compression:'High',size:4096,targetBytes:2048}
+  assert.equal(validateUpload(request).targetBytes,2048)
+  for(const targetBytes of [-1,1,Infinity,4096,3000.5]){
+    assert.throws(()=>validateUpload({...request,targetBytes}))
+  }
+  assert.throws(()=>validateUpload({...request,compression:'None'}))
+})

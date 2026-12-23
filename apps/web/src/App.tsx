@@ -1,3 +1,4 @@
+import MeshTools from './features/converter/MeshTools'
 import { useEffect, useRef, useState } from 'react'
 import {
   ACCEPTED_FORMATS,
@@ -31,9 +32,11 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
   const guide=findGuide(path)
   const compressPage = path.startsWith('/compress')
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const [selection,setSelection]=useState(0)
   const [file, setFile] = useState<File | null>(null)
   const [fileError, setFileError] = useState('')
   const [isDragging, setIsDragging] = useState(false)
+  const [targetSize,setTargetSize]=useState('')
   const [compression, setCompression] = useState<(typeof COMPRESSION_LEVELS)[number]>('None')
   const [outputFormat, setOutputFormat] = useState('GLB')
   const [apiOnline, setApiOnline] = useState(false)
@@ -63,18 +66,22 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
   const outputs = [...groups.recommended, ...groups.other]
   const selectedOutput = compressPage ? inputFormat ?? 'GLB' : outputs.find((format) => format === outputFormat) ?? outputs[0] ?? 'GLB'
   const locked = job.busy || job.canResume || downloading
-  const selectedCompression = compressPage ? compression : 'None'
-  const compressible = !compressPage || (!!inputFormat && getCompressionLevels(inputFormat).length > 1 && compression !== 'None')
+  const goal=compressPage&&file&&targetSize?Math.round(Number(targetSize)*1024**2):undefined
+  const ratio=goal&&file?goal/file.size:undefined
+  const selectedCompression = !compressPage?'None':ratio===undefined?compression:
+    ratio>=0.85?'Low':ratio>=0.6?'Medium':'High'
+  const compressible = !compressPage || (!!inputFormat && getCompressionLevels(inputFormat).length > 1 && selectedCompression !== 'None')
   const compressionLevels = getCompressionLevels(selectedOutput)
   const outputWarning = getOutputWarning(selectedOutput)
 
   const local = !!file && !!inputFormat && browserRoute(inputFormat, selectedOutput, file.size, selectedCompression)
   const route = local ? 'browser' : 'server'
-  const ready = !!file && !locked && compressible && (local || serverReady)
+  const ready = (goal===undefined || (goal>=1024&&goal<(file?.size??0))) && !!file && !locked && compressible && (local || serverReady)
   const reduction = job.result ? (1 - job.result.bytes / job.result.originalBytes) * 100 : null
   function begin(forceServer = false) {
+    if (goal!==undefined && !ready)return
     if (!file || !inputFormat || locked || !compressible || (forceServer ? !serverReady : !ready)) return
-    void start(file, inputFormat, selectedOutput, selectedCompression, forceServer ? 'server' : route)
+    void start(file, inputFormat, selectedOutput, selectedCompression, forceServer ? 'server' : route,goal)
   }
 
   function selectFile(candidate?: File) {
@@ -93,6 +100,8 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
       return
     }
 
+    setTargetSize('')
+    setSelection(n=>n+1)
     setFile(candidate)
     const format=getFormatFromFilename(candidate.name)!
     const options=getOutputGroups(format)
@@ -203,8 +212,9 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
           </div>
           <div className="preview-window">
             <div className="preview-grid" aria-hidden="true" />
-            <ModelPreview key={file ? file.name + ':' + file.size + ':' + file.lastModified : 'empty'} file={file} result={job.result} busy={job.busy} serverReady={serverReady} />
+            <ModelPreview key={selection} file={file} result={job.result} busy={job.busy} serverReady={serverReady} />
           </div>
+          {file && <MeshTools key={selection} file={file}/>}
         </div>
 
         <aside className="settings-panel">
@@ -241,16 +251,23 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
             <div className="compression-options" id="compression" role="group" aria-label="Compression level">
               {COMPRESSION_LEVELS.filter(level => level !== 'None').map((level) => (
                 <button
-                  className={compression === level ? 'compression-option selected' : 'compression-option'}
+                  className={selectedCompression === level ? 'compression-option selected' : 'compression-option'}
                   type="button"
                   key={level}
-                  aria-pressed={compression === level}
+                  aria-pressed={selectedCompression === level}
                   disabled={!inputFormat || locked || !compressionLevels.includes(level)}
-                  onClick={() => { setCompression(level); reset() }}
+                  onClick={() => { setTargetSize('');setCompression(level); reset() }}
                 >{level}</button>
               ))}
             </div>
-            <div className="compression-detail"><span>Selected</span><b>{compression}</b></div>
+            <div className="compression-detail"><span>Selected</span><b>{selectedCompression}</b></div>
+            {file&&compressionLevels.length>1&&<>
+              <label className="target-size">Optional target in MiB
+                <input placeholder="Use preset" type="number" step="any" min="0.001" disabled={locked} value={targetSize} list="size-goals" onChange={e=>{setTargetSize(e.target.value);reset()}}/>
+                <datalist id="size-goals">{[5,10,20,50].map(n=><option key={n} value={n}/>)}</datalist>
+              </label>
+              {goal!==undefined&&<p role="status">{goal<1024||goal>=file.size?'Choose a target below the original size and at least 1 KiB.':job.result?job.result.bytes<=goal?'Target met.':'Target missed. The best verified result is available.':'One pass with an automatic preset. Mesh simplification may reduce detail. Exact size is not guaranteed.'}</p>}
+            </>}
           </div>
 
           <div className="setting-divider" />
@@ -280,11 +297,11 @@ function SingleWorkspace({onPackage}:{onPackage:(assets:Promise<Asset[]>,compres
             <span>{job.busy || job.canResume ? job.stage : !file ? 'Add a file to continue' : compressPage ? 'Compress model' : local ? 'Convert in browser' : 'Convert on server'}</span>
             <span aria-hidden="true">↗</span>
           </button>
-          {job.busy && job.serverStatus !== 'active' && <button className="job-action" type="button" onClick={() => void cancelCurrent()}>Cancel</button>}
+          {job.busy && <button className="job-action" type="button" onClick={() => void cancelCurrent()}>Cancel</button>}
           {job.busy && job.route === 'server' && (job.serverStatus !== null || job.stage === 'Reconnecting to server' || job.stage === 'Submitting job') && <button className="job-action" type="button" onClick={pauseTracking}>Pause status tracking (job may continue)</button>}
           {job.canResume && <><button className="job-action" type="button" onClick={() => void resumeTracking()}>Resume tracking</button><button className="job-action" type="button" onClick={reset}>Forget job (may continue on server)</button></>}
           {job.fallback && !job.busy && <button className="job-action" type="button" disabled={!serverReady} onClick={() => begin(true)}>Upload and convert on server instead</button>}
-          {job.busy && job.serverStatus === 'active' && <p className="privacy-note">Active server conversions cannot be cancelled yet.</p>}
+
           {job.result && <button className="job-action download-action" type="button" disabled={downloading} onClick={() => void downloadResult()}>{downloading ? 'Preparing download…' : 'Download ' + selectedOutput}</button>}
           {downloadError && <p className="error-message" role="alert">{downloadError}</p>}
           {job.result&&!job.busy&&printableFormat(selectedOutput)&&<PrintNextStep placement={compressPage?'compression_result':'conversion_result'}/>}
